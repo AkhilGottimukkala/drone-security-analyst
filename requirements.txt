@@ -1,0 +1,8 @@
+streamlit>=1.50
+pandas
+altair
+pillow
+numpy
+opencv-python-headless
+openai
+pytest
