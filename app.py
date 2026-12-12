@@ -1,5 +1,8 @@
 """Dashboard over the results produced by run_video.py (results/results.db + results/thumbs)."""
 import os
+import subprocess
+import sys
+import tempfile
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -16,10 +19,53 @@ st.markdown("""<style>
 </style>""", unsafe_allow_html=True)
 
 st.sidebar.title("🛰️ Drone Security Analyst")
-RES = st.sidebar.text_input("Results folder", "results")
+
+# --- Instant Live Video Upload & Run (No Git Push Needed) ---
+st.sidebar.subheader("⚡ Analyze New Video Live")
+uploaded_video = st.sidebar.file_uploader("Upload video (.mp4 / .avi / .mov)", type=["mp4", "avi", "mov"])
+sim_start = st.sidebar.text_input("Patrol start time", value="2026-12-12 14:00")
+gate_thresh = st.sidebar.slider("Motion gate threshold", 0.0, 3.0, 0.5, 0.1)
+
+if uploaded_video is not None and st.sidebar.button("Run Analysis Now", type="primary", use_container_width=True):
+    out_folder = "results_live"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
+        tmp.write(uploaded_video.read())
+        tmp_video_path = tmp.name
+
+    with st.spinner("Sampling frames & running VLM analysis (~15–30s)..."):
+        cmd = [
+            sys.executable,
+            "run_video.py",
+            "--video", tmp_video_path,
+            "--telemetry", "telemetry.csv",
+            "--start", sim_start,
+            "--every", "1.0",
+            "--window", "4",
+            "--gate", str(gate_thresh),
+            "--out", out_folder,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+
+    if os.path.exists(tmp_video_path):
+        os.remove(tmp_video_path)
+
+    if proc.returncode == 0:
+        st.session_state["results_dir"] = out_folder
+        st.session_state["chat"] = []
+        st.sidebar.success("Live analysis complete!")
+        st.rerun()
+    else:
+        st.sidebar.error("Video processing failed:")
+        st.sidebar.code(proc.stderr[-800:])
+
+st.sidebar.markdown("---")
+
+# --- Results Folder Selector (Defaults to 'results', switches automatically on live run) ---
+st.session_state.setdefault("results_dir", "results")
+RES = st.sidebar.text_input("Results folder", key="results_dir")
 DB = os.path.join(RES, "results.db")
 if not os.path.exists(DB):
-    st.error(f"No results found at {DB}. Run `python run_video.py --video <file> --out {RES}` first.")
+    st.error(f"No results found at {DB}. Upload a video in the sidebar or run `python run_video.py --video <file> --out {RES}`.")
     st.stop()
 
 @st.cache_resource
@@ -54,34 +100,63 @@ with tabs[0]:
         d = pd.DataFrame(ents)
         d["label"] = d["id"] + " · " + d["type"] + " · " + d["description"].str.slice(0, 28)
         d["end"] = d["last_seen"].clip(lower=d["first_seen"] + 1)
-        bars = alt.Chart(d).mark_bar(height=14).encode(x=alt.X("first_seen:Q", title="Video time (s)"), x2="end:Q",
-                                                      y=alt.Y("label:N", title=None, sort=None), color=alt.Color("type:N", title="Type"),
-                                                      tooltip=["id", "type", "description", "appearances", "entries"])
+        bars = alt.Chart(d).mark_bar(height=14).encode(
+            x=alt.X("first_seen:Q", title="Video time (s)"),
+            x2="end:Q",
+            y=alt.Y("label:N", title=None, sort=None),
+            color=alt.Color("type:N", title="Type"),
+            tooltip=["id", "type", "description", "appearances", "entries"],
+        )
         layers = [bars]
         if alerts:
             a = pd.DataFrame(alerts)
             layers.append(alt.Chart(a).mark_rule(strokeDash=[4, 3], color="#c0152f").encode(x="t:Q", tooltip=["clock", "severity", "message"]))
         st.altair_chart(alt.layer(*layers).properties(height=max(160, 28 * len(d))), width="stretch")
         st.caption("Bars = how long each tracked object was present. Red dashed lines = alerts.")
+
+    if alerts:
+        st.subheader("Incident Timestamps")
+        st.dataframe(
+            pd.DataFrame([
+                {
+                    "Video Time": fmt_t(a["t"]),
+                    "Clock Time": a["clock"],
+                    "Severity": a["severity"],
+                    "Category": a["category"].upper(),
+                    "Incident": a["message"],
+                }
+                for a in sorted(alerts, key=lambda x: x["t"])
+            ]),
+            width="stretch",
+            hide_index=True,
+        )
+
     st.subheader("Running summary (agent memory)")
     st.write(store.get_meta("running_summary", ""))
 
 with tabs[1]:
-    if not alerts: st.success("No alerts raised.")
+    if not alerts:
+        st.success("No alerts raised.")
     thumbs = {w["id"]: w["thumb"] for w in windows}
     for a in sorted(alerts, key=lambda x: x["t"]):
         l, r = st.columns([1, 4])
         th = os.path.join(RES, thumbs.get(a["window_id"], "") or "")
-        if thumbs.get(a["window_id"]) and os.path.exists(th): l.image(th)
-        r.markdown(f"<div class='card {a['severity']}'><span class='sev {a['severity']}'>{a['severity']}</span> <b>{a['category'].upper()}</b> · "
-                   f"{a['message']}<br><small>🕒 {a['clock']} (t={fmt_t(a['t'])}) · confidence {a['confidence']:.2f} · source: {a['source']}</small><br>"
-                   f"<small><b>Evidence:</b> {a['evidence']}</small><br><small>➜ <b>Recommended:</b> {a['recommendation']}</small></div>", unsafe_allow_html=True)
+        if thumbs.get(a["window_id"]) and os.path.exists(th):
+            l.image(th)
+        r.markdown(
+            f"<div class='card {a['severity']}'><span class='sev {a['severity']}'>{a['severity']}</span> "
+            f"<b>[{fmt_t(a['t'])} · {a['clock']}] {a['category'].upper()}</b> · {a['message']}<br>"
+            f"<small>🕒 Exact Time: <b>{a['clock']}</b> (video offset <b>{fmt_t(a['t'])}</b>) · confidence {a['confidence']:.2f} · source: {a['source']}</small><br>"
+            f"<small><b>Evidence:</b> {a['evidence']}</small><br><small>➜ <b>Recommended:</b> {a['recommendation']}</small></div>",
+            unsafe_allow_html=True,
+        )
 
 with tabs[2]:
     for w in windows:
         l, r = st.columns([1, 4])
         th = os.path.join(RES, w["thumb"] or "")
-        if w["thumb"] and os.path.exists(th): l.image(th)
+        if w["thumb"] and os.path.exists(th):
+            l.image(th)
         r.markdown(f"**{fmt_t(w['t_start'])}–{fmt_t(w['t_end'])}** · {w['clock']}" + (" · _skipped by motion gate_" if w["skipped"] else ""))
         r.write(w["description"])
 
@@ -91,19 +166,43 @@ with tabs[3]:
     t1, t2 = st.slider("Time window (s)", 0, int(tmax) + 1, (0, int(tmax) + 1))
     rows = store.search_windows(q, 50) if q else store.get_windows(t1, t2)
     rows = [r for r in rows if r["t_end"] >= t1 and r["t_start"] <= t2]
-    st.dataframe(pd.DataFrame([{"time": f"{fmt_t(r['t_start'])}-{fmt_t(r['t_end'])}", "description": r["description"]} for r in rows]), width="stretch", hide_index=True)
+    st.dataframe(
+        pd.DataFrame([
+            {
+                "video_time": f"{fmt_t(r['t_start'])}-{fmt_t(r['t_end'])}",
+                "clock_time": r["clock"],
+                "description": r["description"],
+            }
+            for r in rows
+        ]),
+        width="stretch",
+        hide_index=True,
+    )
 
 with tabs[4]:
-    st.caption("Live model on: the VLM answers from retrieved facts. Off: the retrieved facts are shown directly." + (" (live model ON)" if vlm else ""))
-    st.write("Try: *What objects were in the video?* · *Show all truck events* · *Anything suspicious?* · *What happened between 00:10 and 00:30?*")
+    st.caption("Live model on: the VLM answers from retrieved facts with exact timestamps. Off: retrieved facts are shown directly." + (" (live model ON)" if vlm else ""))
+    st.write("Try: *What time did each incident happen?* · *What objects were in the video?* · *Anything suspicious?* · *What happened between 00:10 and 00:30?*")
     st.session_state.setdefault("chat", [])
-    for role, msg in st.session_state.chat: st.chat_message(role).markdown(msg)
+    for role, msg in st.session_state.chat:
+        st.chat_message(role).markdown(msg)
     if prompt := st.chat_input("Ask about the video…"):
-        st.session_state.chat += [("user", prompt), ("assistant", qa.answer(store, prompt, vlm))]
+        timestamped_prompt = (
+            f"{prompt}\n\n"
+            "(Note: In your answer, explicitly state the exact video time offset MM:SS and wall-clock timestamp for every incident, alert, or sighting mentioned.)"
+        )
+        st.session_state.chat += [("user", prompt), ("assistant", qa.answer(store, timestamped_prompt, vlm))]
         st.rerun()
 
 with tabs[5]:
-    st.dataframe(pd.DataFrame(ents), width="stretch", hide_index=True)
+    if ents:
+        ent_df = pd.DataFrame(ents)
+        if "first_seen" in ent_df.columns:
+            ent_df.insert(1, "first_seen_time", ent_df["first_seen"].apply(fmt_t))
+        if "last_seen" in ent_df.columns:
+            ent_df.insert(2, "last_seen_time", ent_df["last_seen"].apply(fmt_t))
+        st.dataframe(ent_df, width="stretch", hide_index=True)
+    else:
+        st.info("No tracked entities recorded.")
 
 with tabs[6]:
     p = os.path.join(os.path.dirname(__file__), "DESIGN.md")
